@@ -61,14 +61,21 @@ def main(args):
     rets = answer_mt_bench.run_batch(
         arguments,
         temperature=0,
-        max_new_tokens=256,
+        max_new_tokens=2048,
         num_threads=args.parallel,
         progress_bar=True,
     )
     answers = [[s["answer_1"], s["answer_2"]] for s in rets]
     latency = time.time() - tic
+    num_output_tokens = sum(
+        s.get_meta_info("answer_1")["completion_tokens"]
+        + s.get_meta_info("answer_2")["completion_tokens"]
+        for s in rets
+    )
 
-    print(f"#questions: {len(questions)}, Latency: {latency:.2f}")
+    output_throughput = num_output_tokens / latency
+
+    print(f"#questions: {len(questions)}, Latency: {latency:.2f},  Throughput: {output_throughput:.2f} token/s")
 
     # Write results
     model_id = backend.model_info["model_path"]

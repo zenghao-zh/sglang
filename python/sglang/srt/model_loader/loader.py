@@ -60,6 +60,11 @@ from sglang.srt.utils import (
     is_pin_memory_available,
     set_weight_attrs,
 )
+from sglang.srt.layers.quantization.hadamard_utils import (
+    register_online_had, 
+    monkey_patch_qk_rotation
+)
+
 
 
 @contextmanager
@@ -373,7 +378,25 @@ class DefaultModelLoader(BaseModelLoader):
                     model_config,
                     self.load_config,
                 )
+            # model.quant_config.down_online_had = False
+            # model.quant_config.qk_online_had = False
+            if model.quant_config is not None and model.quant_config.down_online_had:
+                register_online_had(model)
+            
+            if model.quant_config is not None and model.quant_config.qk_online_had:
+                # wrap rope for online_had and rope output capture
+                rope_module_name = "rotary_emb"
+                layers = model.model.layers
+                for layer in layers:
+                    monkey_patch_qk_rotation(
+                        layer.self_attn,
+                        rope_module_name,
+                        config=model.config,
+                        online_had=model.quant_config.qk_online_had,
+                    )
 
+                    
+            
             model.load_weights(self._get_all_weights(model_config, model))
 
             for _, module in model.named_modules():

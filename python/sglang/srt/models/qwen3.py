@@ -331,5 +331,10 @@ class Qwen3ForCausalLM(nn.Module):
     def load_kv_cache_scales(self, quantization_param_path: str) -> None:
         self.model.load_kv_cache_scales(quantization_param_path)
 
+    # def set_eagle3_layers_to_capture(self):
+    #     self.capture_aux_hidden_states = True
+    #     num_layers = self.config.num_hidden_layers
+    #     self.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
+
 
 EntryClass = Qwen3ForCausalLM

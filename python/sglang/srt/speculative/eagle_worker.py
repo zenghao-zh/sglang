@@ -36,6 +36,8 @@ from sglang.srt.speculative.eagle_utils import (
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import empty_context, fast_topk, get_available_gpu_memory, is_cuda
 
+import time 
+
 if is_cuda():
     from sgl_kernel import segment_packbits
 
@@ -116,10 +118,10 @@ class EAGLEWorker(TpModelWorker):
                 req_to_token_pool=self.req_to_token_pool,
                 token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             )
+        if not self.speculative_algorithm.is_n_eagle3():
+            embed, head = self.target_worker.model_runner.model.get_embed_and_head()
 
-        embed, head = self.target_worker.model_runner.model.get_embed_and_head()
-
-        if self.speculative_algorithm.is_eagle3():
+        if self.speculative_algorithm.is_eagle3() and not self.speculative_algorithm.is_n_eagle3():
             # EAGLE3 models don't share lm_head
             self.draft_model_runner.model.set_embed(embed)
 
@@ -127,6 +129,8 @@ class EAGLEWorker(TpModelWorker):
             self.hot_token_id = self.draft_model_runner.model.get_hot_token_id().to(
                 embed.device
             )
+        elif self.speculative_algorithm.is_n_eagle3():
+            pass
         else:
             if self.hot_token_id is not None:
                 head = head.clone()
@@ -461,9 +465,13 @@ class EAGLEWorker(TpModelWorker):
             spec_info.hidden_states = hidden_states
 
             # Run forward
+            # start = time.time()
             logits_output = self.draft_model_runner.model.forward(
                 forward_batch.input_ids, forward_batch.positions, forward_batch
             )
+            # end = time.time()
+            # logger.info(f"kv长度: {forward_batch.positions[0].item()}, 输入长度: {input_ids.shape[0]}, 推理时间: {end-start:6f} 秒")
+
             self._detect_nan_if_needed(logits_output)
             probs = torch.softmax(logits_output.next_token_logits, dim=-1)
             topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
@@ -478,9 +486,12 @@ class EAGLEWorker(TpModelWorker):
         batch.forward_mode = ForwardMode.TARGET_VERIFY
         batch.spec_info = spec_info
         model_worker_batch = batch.get_model_worker_batch()
+        # start = time.time()
         logits_output, _ = self.target_worker.forward_batch_generation(
             model_worker_batch, skip_sample=True
         )
+        # end = time.time()
+        # logger.info(f"kv长度: {model_worker_batch.seq_lens[0].item()}, 输入长度: {model_worker_batch.input_ids.shape[0]}, 推理时间: {end-start:6f} 秒")
         self._detect_nan_if_needed(logits_output)
         spec_info.hidden_states = logits_output.hidden_states
         res: EagleVerifyOutput = spec_info.verify(

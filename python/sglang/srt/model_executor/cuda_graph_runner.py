@@ -251,9 +251,9 @@ class CudaGraphRunner:
                     ),
                 }
 
-            # Speculative_inference
+            # Speculative_inference add n_eagle3 feature
             if (
-                model_runner.spec_algorithm.is_eagle3()
+                model_runner.spec_algorithm.is_eagle3() and not model_runner.spec_algorithm.is_n_eagle3()
                 and not model_runner.is_draft_worker
             ):
                 self.hidden_states = torch.zeros(
@@ -264,6 +264,8 @@ class CudaGraphRunner:
                     dtype=self.model_runner.dtype,
                 )
                 self.model_runner.model.set_eagle3_layers_to_capture()
+            elif model_runner.spec_algorithm.is_n_eagle3():
+                pass
             elif model_runner.spec_algorithm.is_eagle():
                 self.hidden_states = torch.zeros(
                     (self.max_num_token, self.model_runner.model_config.hidden_size),
