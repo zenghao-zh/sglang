@@ -31,6 +31,7 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from sglang.srt.utils import set_weight_attrs
+from sglang.srt.layers.quantization import hadamard_utils
 
 logger = logging.getLogger(__name__)
 
@@ -1271,6 +1272,13 @@ class RowParallelLinear(LinearBase):
             param.load_row_parallel_weight(loaded_weight)
 
     def forward(self, input_):
+        input_dtype = input_.dtype
+        if hasattr(self, 'online_full_had') and self.online_full_had:
+            if self.fp32_had: # Full Hadamard in FP32
+                input_ = hadamard_utils.matmul_hadU_cuda(input_.float(), self.had_K, self.K).to(input_dtype)
+            else: # Full Hadamard in FP16
+                input_ = hadamard_utils.matmul_hadU_cuda(input_, self.had_K, self.K)
+
         if self.input_is_parallel:
             input_parallel = input_
         else:

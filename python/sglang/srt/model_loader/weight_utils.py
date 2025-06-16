@@ -145,6 +145,8 @@ def get_quant_config(
     hf_text_config = getattr(model_config.hf_config, "text_config", None)
     if hf_quant_config is None and hf_text_config is not None:
         hf_quant_config = getattr(hf_text_config, "quantization_config", None)
+    if hf_quant_config is None and "rotate" in model_config.quantization:
+        hf_quant_config = quant_cls.from_config({'model_path':model_config.model_path})
     if hf_quant_config is None:
         # compressed-tensors uses a compressions_config
         hf_quant_config = getattr(model_config.hf_config, "compression_config", None)

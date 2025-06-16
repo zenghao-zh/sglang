@@ -472,6 +472,17 @@ class Qwen2ForCausalLM(nn.Module):
         ]
 
         params_dict = dict(self.named_parameters())
+        if self.quant_config.load_fake_quant_model:
+            weights = dict(weights)
+            for name, loaded_weight in weights.items():
+                if 'scale' not in name:
+                    continue
+                param_name = '.'.join(name.split('.')[:-2])+'.weight'
+                weights[param_name] = torch.round(weights[param_name]/loaded_weight)
+
+            weights = weights.items()
+
+
         for name, loaded_weight in weights:
             layer_id = get_layer_id(name)
             if (
@@ -502,6 +513,8 @@ class Qwen2ForCausalLM(nn.Module):
                     continue
             if name.startswith("model.vision_tower") and name not in params_dict:
                 continue
+            if name.endswith("weight_quantizer.scale"):
+                name = name.replace("weight_quantizer.scale", "weight_scale")
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
