@@ -30,6 +30,7 @@ from sglang.srt.hf_transformers_utils import (
 from sglang.srt.layers.quantization import QUANTIZATION_METHODS
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import get_bool_env_var, is_hip
+from xpu_modelopt.utils import load_compress_cfg
 
 logger = logging.getLogger(__name__)
 
@@ -60,9 +61,11 @@ class ModelConfig:
         override_config_file: Optional[str] = None,
         is_draft_model: bool = False,
         impl: Union[str, ModelImpl] = ModelImpl.AUTO,
+        compressed_model_path: Optional[str] = None,
     ) -> None:
 
         self.model_path = model_path
+        self.compressed_model_path= compressed_model_path
         self.revision = revision
         self.quantization = quantization
         self.impl = impl
@@ -81,6 +84,9 @@ class ModelConfig:
             model_override_args=self.model_override_args,
             **kwargs,
         )
+
+        if compressed_model_path:
+            self.compressed_config = load_compress_cfg(os.path.join(compressed_model_path, "compress_config.yaml"))
 
         self.hf_text_config = get_hf_text_config(self.hf_config)
         self.attention_chunk_size = getattr(
@@ -265,6 +271,7 @@ class ModelConfig:
             dtype=server_args.dtype,
             quantization=server_args.quantization,
             impl=server_args.impl,
+            compressed_model_path=server_args.compressed_model_path,
             **kwargs,
         )
 

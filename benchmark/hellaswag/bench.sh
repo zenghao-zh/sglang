@@ -1,0 +1,1 @@
+python -m sglang.launch_server --model-path /ssd7/haozeng/models/Meta-Llama-3-8B --port 30000 --dtype bfloat16 --tp-size 2 --attention-backend flashinfer --sampling-backend flashinfer --compressed-model-path /ssd7/haozeng/xpu_modelopt_sq/tasks/llama/output

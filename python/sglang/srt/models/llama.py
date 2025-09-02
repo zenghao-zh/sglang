@@ -33,6 +33,7 @@ from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
+    ColumnParallelLinear,
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
@@ -76,6 +77,20 @@ class LlamaMLP(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("gate_up_proj", prefix),
         )
+        self.gate_proj = ColumnParallelLinear(
+            hidden_size,
+            intermediate_size,
+            bias=False,
+            quant_config=quant_config,
+            prefix=add_prefix("gate_proj", prefix),
+        )
+        self.up_proj = ColumnParallelLinear(
+            hidden_size,
+            intermediate_size,
+            bias=False,
+            quant_config=quant_config,
+            prefix=add_prefix("up_proj", prefix),
+        )
         self.down_proj = RowParallelLinear(
             intermediate_size,
             hidden_size,
@@ -92,7 +107,12 @@ class LlamaMLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x, forward_batch=None):
-        gate_up, _ = self.gate_up_proj(x)
+        # gate_up, _ = self.gate_up_proj(x)
+        # 使用单独的 gate_proj 和 up_proj
+        gate, _ = self.gate_proj(x)
+        up, _ = self.up_proj(x)
+        # 将 gate 和 up 合并，然后传给 act_fn
+        gate_up = torch.cat([gate, up], dim=-1)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
@@ -151,6 +171,27 @@ class LlamaAttention(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("qkv_proj", prefix),
         )
+        self.q_proj = ColumnParallelLinear(
+            hidden_size,
+            self.total_num_heads * self.head_dim,
+            bias=bias,
+            quant_config=quant_config,
+            prefix=add_prefix("q_proj", prefix),
+        )
+        self.k_proj = ColumnParallelLinear(
+            hidden_size,
+            self.total_num_kv_heads * self.head_dim,
+            bias=bias,
+            quant_config=quant_config,
+            prefix=add_prefix("k_proj", prefix),
+        )
+        self.v_proj = ColumnParallelLinear(
+            hidden_size,
+            self.total_num_kv_heads * self.head_dim,
+            bias=bias,
+            quant_config=quant_config,
+            prefix=add_prefix("v_proj", prefix),
+        )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             hidden_size,
@@ -183,7 +224,11 @@ class LlamaAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        # qkv, _ = self.qkv_proj(hidden_states)
+        q, _ = self.q_proj(hidden_states)
+        k, _ = self.k_proj(hidden_states)
+        v, _ = self.v_proj(hidden_states)
+        qkv = torch.cat([q, k, v], dim=-1)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)
         attn_output = self.attn(q, k, v, forward_batch)
@@ -594,6 +639,48 @@ class LlamaForCausalLM(nn.Module):
                     weight_loader(param, loaded_weight)
                 else:
                     logger.warning(f"Parameter {name} not found in params_dict")
+        
+        ## 加载完weight后，把qkv_proj的weight也拆分到q_proj, k_proj, v_proj，把gate_up_proj的weight拆分到gate_proj和up_proj
+        self._split_weights_after_loading()
+
+    def _split_weights_after_loading(self):
+        """将合并的权重拆分到单独的投影层"""
+        # 遍历所有层进行权重拆分
+        for layer_idx in range(self.model.start_layer, self.model.end_layer):
+            if isinstance(self.model.layers[layer_idx], nn.Identity):
+                continue
+                
+            layer = self.model.layers[layer_idx]
+            
+            # 拆分 attention 层的 qkv_proj 权重到 q_proj, k_proj, v_proj
+            self._split_qkv_weights(layer.self_attn)
+            
+            # 拆分 MLP 层的 gate_up_proj 权重到 gate_proj, up_proj
+            self._split_gate_up_weights(layer.mlp)
+    
+    def _split_qkv_weights(self, attention_layer):
+        """将 qkv_proj 的权重拆分到 q_proj, k_proj, v_proj"""
+        qkv_weight = attention_layer.qkv_proj.weight.data
+        
+        # 计算各个投影的尺寸
+        q_size = attention_layer.q_size
+        kv_size = attention_layer.kv_size
+        
+        # 拆分权重
+        attention_layer.q_proj.weight.data = qkv_weight[:q_size].clone()
+        attention_layer.k_proj.weight.data = qkv_weight[q_size:q_size + kv_size].clone()
+        attention_layer.v_proj.weight.data = qkv_weight[q_size + kv_size:q_size + 2*kv_size].clone()
+        
+    def _split_gate_up_weights(self, mlp_layer):
+        """将 gate_up_proj 的权重拆分到 gate_proj, up_proj"""
+        gate_up_weight = mlp_layer.gate_up_proj.weight.data
+        
+        # gate_up_proj 包含 [gate_proj, up_proj] 的权重，按照第一个维度拆分
+        intermediate_size = gate_up_weight.size(0) // 2
+        
+        # 拆分权重
+        mlp_layer.gate_proj.weight.data = gate_up_weight[:intermediate_size].clone()
+        mlp_layer.up_proj.weight.data = gate_up_weight[intermediate_size:].clone()
 
     def get_weights_by_name(
         self, name: str, truncate_size: int = 100, tp_size: int = 1

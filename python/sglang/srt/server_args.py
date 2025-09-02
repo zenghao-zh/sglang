@@ -239,6 +239,9 @@ class ServerArgs:
     custom_weight_loader: Optional[List[str]] = None
     weight_loader_disable_mmap: bool = False
 
+    # Compress model path
+    compressed_model_path: Optional[str] = None
+
     def __post_init__(self):
         # Expert parallelism
         if self.enable_ep_moe:
@@ -1604,6 +1607,12 @@ class ServerArgs:
             "--weight-loader-disable-mmap",
             action="store_true",
             help="Disable mmap while loading weight using safetensors.",
+        )
+        parser.add_argument(
+            "--compressed-model-path",
+            type=str,
+            default=None,
+            help="The path to the compressed model.",
         )
 
     @classmethod

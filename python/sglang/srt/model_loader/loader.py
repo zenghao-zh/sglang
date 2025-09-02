@@ -60,6 +60,165 @@ from sglang.srt.utils import (
     is_pin_memory_available,
     set_weight_attrs,
 )
+from sglang.srt.layers.linear import LinearBase, RowParallelLinear
+from xpu_modelopt.compress.tensor_sparser import TensorSparser
+
+
+class LinearInputHook:
+    """Hook class for processing linear layer inputs with smooth scaling and compression."""
+
+    def __init__(self, smooth_scale: torch.Tensor, compress_x: callable = None):
+        self.smooth_scale = smooth_scale
+        self.compress_x = compress_x if compress_x is not None else lambda x: x
+
+    def __call__(self, module, input):
+        """Hook function that processes the input tensor."""
+        x = input[0]  # Get the input tensor
+
+        # Apply smooth scaling: x = (x.view(-1, x.shape[-1]) / self.smooth_scale).view(x.shape)
+        original_shape = x.shape
+        x = x.view(-1, x.shape[-1])
+        x = x / self.smooth_scale
+        x = x.view(original_shape)
+
+        # Apply compression
+        x = self.compress_x(x)
+
+        return x
+
+
+def _is_mlp_or_attention_linear(module_name: str, module: nn.Module) -> bool:
+    """
+    Check if a module is a linear layer in MLP or attention components.
+
+    Args:
+        module_name: Full name of the module (e.g., "model.layers.0.self_attn.q_proj")
+        module: The actual module instance
+
+    Returns:
+        True if this is a linear layer in MLP or attention, False otherwise
+    """
+    if not isinstance(module, LinearBase):
+        return False
+
+    # Common patterns for attention and MLP linear layers
+    attention_patterns = [
+        'self_attn', 'attn', 'attention',
+        'q_proj', 'k_proj', 'v_proj', 'o_proj', 'qkv_proj',
+        'query', 'key', 'value', 'dense',
+        'query_key_value', 'out_proj'
+    ]
+
+    mlp_patterns = [
+        'mlp', 'feed_forward', 'ffn',
+        'gate_up_proj', 'gate_proj', 'up_proj', 'down_proj',
+        'fc1', 'fc2', 'dense_h_to_4h', 'dense_4h_to_h',
+        'w1', 'w2', 'w3'
+    ]
+
+    # Check if module name contains any of the patterns
+    name_lower = module_name.lower()
+    for pattern in attention_patterns + mlp_patterns:
+        if pattern in name_lower:
+            return True
+
+    return False
+
+
+def _setup_input_hooks(model: nn.Module, model_config: ModelConfig, smooth_scales_state_dict: dict = None, target_device: torch.device = None) -> List:
+    """
+    Setup input hooks for MLP and attention linear layers.
+
+    Args:
+        model: The loaded model
+        model_config: Model configuration containing compression settings
+        smooth_scales_state_dict: Dictionary containing smooth scales for each layer
+
+    Returns:
+        List of registered hooks (for cleanup if needed)
+    """
+    hooks = []
+
+    # Get compression configuration if available
+    compress_config = getattr(model_config, 'compressed_config', {})
+    
+    # Default compression function (identity)
+    def default_compress_x(compress_config, is_weight):
+        tensor_sparser = TensorSparser(compress_config, is_weight=is_weight)
+        return tensor_sparser
+
+    # You can implement more sophisticated compression here based on compress_config
+    compress_x = default_compress_x(model_config.compressed_config.inputs, is_weight=False)
+
+    def _get_smooth_scale_for_module(module_name: str) -> float:
+        """Get smooth scale for a specific module, handling TP and fused layers."""
+        if smooth_scales_state_dict is None:
+            return compress_config.get('smooth_scale', 1.0)
+        
+        # Try exact match first
+        smooth_scale_key = f"{module_name}.smooth_scale"
+        if smooth_scale_key in smooth_scales_state_dict:
+            scale_value = smooth_scales_state_dict[smooth_scale_key]
+            assert isinstance(scale_value, torch.Tensor), "smooth_scale should be a tensor"
+            
+            # Check if this is a row parallel layer by examining the module
+            module = None
+            try:
+                # Navigate to the actual module through the model structure
+                module_path = module_name.split('.')
+                current_module = model
+                for path_part in module_path:
+                    current_module = getattr(current_module, path_part)
+                module = current_module
+            except AttributeError:
+                # Module not found, use the scale as is
+                pass
+            
+            
+            # If this is a RowParallelLinear, apply tensor parallel sharding to the scale
+            if module is not None and isinstance(module, RowParallelLinear):
+                tp_rank = get_tensor_model_parallel_rank()
+                tp_size = get_tensor_model_parallel_world_size()
+                
+                # Only shard if we have multi-rank TP setup
+                if tp_size > 1 and len(scale_value.shape) > 0:
+                    # For row parallel layers, the scale should be sharded along the input dimension
+                    # similar to how weights are sharded in RowvLLMParameter.load_row_parallel_weight
+                    if scale_value.numel() > 1:  # Only shard multi-element scales
+                        shard_size = scale_value.shape[1] // tp_size
+                        start_idx = tp_rank * shard_size
+                        end_idx = start_idx + shard_size
+                        scale_value = scale_value[..., start_idx:end_idx]
+                        logger.info(f"Applied TP sharding to smooth_scale for row parallel layer {module_name}: "
+                                  f"rank {tp_rank+1}/{tp_size}, shard [{start_idx}:{end_idx}]")
+            
+            return scale_value.to(target_device) if target_device is not None else scale_value
+        
+        # Fall back to default
+        logger.warning(f"No smooth scale found for {module_name}, using default 1.0.")
+        return torch.tensor(1.0, device=target_device) if target_device is not None else torch.tensor(1.0)
+
+    # Register hooks on target modules
+    registered_modules = []
+    for name, module in model.named_modules():
+        if _is_mlp_or_attention_linear(name, module):
+            # Get the specific smooth scale for this module
+            smooth_scale = _get_smooth_scale_for_module(name)
+            
+            # Create a hook instance for this specific module
+            hook_fn = LinearInputHook(smooth_scale, compress_x=compress_x)
+            
+            logger.info(f"Registering input hook on linear layer: {name} with smooth_scale: {smooth_scale.shape}")
+            hook = module.register_forward_pre_hook(hook_fn)
+            hooks.append(hook)
+            registered_modules.append((name, smooth_scale))
+
+    logger.info(f"Registered {len(hooks)} input hooks on MLP and attention linear layers")
+    
+
+    return hooks
+
+    
 
 
 @contextmanager
@@ -366,6 +525,17 @@ class DefaultModelLoader(BaseModelLoader):
         for source in secondary_weights:
             yield from self._get_weights_iterator(source)
 
+    def _get_compressed_weights(
+        self, model_config: ModelConfig
+    ) -> Generator[Tuple[str, torch.Tensor], None, None]:
+        """Get weights from compressed model path."""
+        model_state_dict = torch.load(
+            os.path.join(model_config.compressed_model_path, "pytorch_model.bin"), 
+            map_location="cpu"
+        )
+        for name, tensor in model_state_dict.items():
+            yield name, tensor
+
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(
             model_config.model_path, model_config.revision, fall_back_to_pt=True
@@ -385,9 +555,20 @@ class DefaultModelLoader(BaseModelLoader):
                     self.load_config,
                 )
 
+            # Choose weights source based on whether we have compressed config
+            if hasattr(model_config, 'compressed_config') and model_config.compressed_config:
+                weights_iterator = self._get_compressed_weights(model_config)
+            else:
+                weights_iterator = self._get_all_weights(model_config, model)
+            
             self.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
+                model, weights_iterator, target_device
             )
+            
+            # Setup input hooks for MLP and attention linear layers
+            if hasattr(model_config, 'compressed_config') and model_config.compressed_config:
+                smooth_scales_state_dict = torch.load(os.path.join(model_config.compressed_model_path, "smooth_scales.bin"), map_location="cpu")
+                _setup_input_hooks(model, model_config, smooth_scales_state_dict, target_device)
 
         return model.eval()
 
