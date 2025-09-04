@@ -61,27 +61,26 @@ from sglang.srt.utils import (
     set_weight_attrs,
 )
 from sglang.srt.layers.linear import LinearBase, RowParallelLinear
-from xpu_modelopt.compress.tensor_sparser import TensorSparser
+from xpu_modelopt.compress.triton_tensor_sparser import TritonTensorSparser
 
 
 class LinearInputHook:
-    """Hook class for processing linear layer inputs with smooth scaling and compression."""
+    """CUDA Graph compatible hook class for processing linear layer inputs with smooth scaling."""
 
     def __init__(self, smooth_scale: torch.Tensor, compress_x: callable = None):
         self.smooth_scale = smooth_scale
+        # 简单处理：如果有compress_x就用，没有就用identity
         self.compress_x = compress_x if compress_x is not None else lambda x: x
-
+        
     def __call__(self, module, input):
-        """Hook function that processes the input tensor."""
+        """CUDA Graph compatible hook function that processes the input tensor."""
         x = input[0]  # Get the input tensor
 
-        # Apply smooth scaling: x = (x.view(-1, x.shape[-1]) / self.smooth_scale).view(x.shape)
+        # Apply smooth scaling using pure tensor operations  
         original_shape = x.shape
-        x = x.view(-1, x.shape[-1])
-        x = x / self.smooth_scale
-        x = x.view(original_shape)
+        x = torch.div(x.view(-1, x.shape[-1]), self.smooth_scale).view(original_shape)
 
-        # Apply compression
+        # Apply compression if available (keep original logic simple)
         x = self.compress_x(x)
 
         return x
@@ -144,7 +143,7 @@ def _setup_input_hooks(model: nn.Module, model_config: ModelConfig, smooth_scale
     
     # Default compression function (identity)
     def default_compress_x(compress_config, is_weight):
-        tensor_sparser = TensorSparser(compress_config, is_weight=is_weight)
+        tensor_sparser = TritonTensorSparser(compress_config, is_weight=is_weight)
         return tensor_sparser
 
     # You can implement more sophisticated compression here based on compress_config
@@ -215,7 +214,6 @@ def _setup_input_hooks(model: nn.Module, model_config: ModelConfig, smooth_scale
 
     logger.info(f"Registered {len(hooks)} input hooks on MLP and attention linear layers")
     
-
     return hooks
 
     
@@ -569,6 +567,7 @@ class DefaultModelLoader(BaseModelLoader):
             if hasattr(model_config, 'compressed_config') and model_config.compressed_config:
                 smooth_scales_state_dict = torch.load(os.path.join(model_config.compressed_model_path, "smooth_scales.bin"), map_location="cpu")
                 _setup_input_hooks(model, model_config, smooth_scales_state_dict, target_device)
+                torch.cuda.synchronize()
 
         return model.eval()
 
