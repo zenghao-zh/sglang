@@ -8,7 +8,7 @@ BACKEND=sglang
 
 CUDA_VISIBLE_DEVICES=4,5 lm_eval \
         --model ${BACKEND} \
-        --model_args pretrained=${MODEL_BASE_PATH},tp_size=2,attention_backend=flashinfer,sampling_backend=flashinfer,mem_fraction_static=0.6,compressed_model_path=${COMPRESSED_MODEL_PATH},dtype=auto \
+        --model_args pretrained=${MODEL_BASE_PATH},tp_size=2,attention_backend=flashinfer,sampling_backend=flashinfer,mem_fraction_static=0.7,compressed_model_path=${COMPRESSED_MODEL_PATH},dtype=auto \
         --tasks hellaswag \
         --device cuda \
         --batch_size auto:2
