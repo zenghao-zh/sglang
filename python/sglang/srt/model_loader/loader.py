@@ -531,6 +531,11 @@ class DefaultModelLoader(BaseModelLoader):
             os.path.join(model_config.compressed_model_path, "pytorch_model.bin"), 
             map_location="cpu"
         )
+        state_dict = {}
+        for name, tensor in model_state_dict.items():
+            if ('weight' in name or 'bias' in name) and 'module.weight' not in name:
+                state_dict[name] = tensor
+        model_state_dict = state_dict
         for name, tensor in model_state_dict.items():
             yield name, tensor
 

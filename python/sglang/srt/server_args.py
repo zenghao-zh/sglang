@@ -241,6 +241,7 @@ class ServerArgs:
 
     # Compress model path
     compressed_model_path: Optional[str] = None
+    compressed_model_method: Optional[str] = None
 
     def __post_init__(self):
         # Expert parallelism
@@ -1613,6 +1614,13 @@ class ServerArgs:
             type=str,
             default=None,
             help="The path to the compressed model.",
+        )
+        parser.add_argument(
+            "--compressed-model-method",
+            type=str,
+            default="sq-format",
+            choices=["sq-format", "spin-quant"],
+            help="The method to compress the model. Default is sq-format.",
         )
 
     @classmethod

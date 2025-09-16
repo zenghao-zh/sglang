@@ -31,6 +31,7 @@ from sglang.srt.layers.quantization import QUANTIZATION_METHODS
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import get_bool_env_var, is_hip
 from xpu_modelopt.utils import load_compress_cfg
+from xpu_modelopt.compress.compress_config import CompressConfig
 
 logger = logging.getLogger(__name__)
 
@@ -62,10 +63,12 @@ class ModelConfig:
         is_draft_model: bool = False,
         impl: Union[str, ModelImpl] = ModelImpl.AUTO,
         compressed_model_path: Optional[str] = None,
+        compressed_model_method: Optional[str] = None,
     ) -> None:
 
         self.model_path = model_path
         self.compressed_model_path= compressed_model_path
+        self.compressed_model_method = compressed_model_method
         self.revision = revision
         self.quantization = quantization
         self.impl = impl
@@ -86,7 +89,27 @@ class ModelConfig:
         )
 
         if compressed_model_path:
-            self.compressed_config = load_compress_cfg(os.path.join(compressed_model_path, "compress_config.yaml"))
+            if compressed_model_method == "sq-format":
+                self.compressed_config = load_compress_cfg(os.path.join(compressed_model_path, "compress_config.yaml"))
+            elif compressed_model_method == "spin-quant":
+                with open(os.path.join(compressed_model_path, "spinquant_config.json"), 'r') as f:
+                    spinquant_config = json.load(f)
+                self.compressed_config = CompressConfig()
+                self.compressed_config.inputs.quantize = True
+                self.compressed_config.inputs.high_bits = spinquant_config['a_bits']
+                self.compressed_config.inputs.low_bits = -1
+                self.compressed_config.inputs.bank_size = spinquant_config['a_groupsize']
+                self.compressed_config.inputs.quant_method = 'per_bank'
+                self.compressed_config.inputs.kv_prefill_compress = False
+                
+                self.compressed_config.weights.quantize = True
+                self.compressed_config.weights.high_bits = spinquant_config['w_bits']
+                self.compressed_config.weights.low_bits = -1
+                self.compressed_config.weights.bank_size = spinquant_config['w_groupsize']
+                self.compressed_config.weights.quant_method = 'per_bank'
+                self.compressed_config.weights.kv_prefill_compress = False
+            else:
+                raise ValueError(f"Invalid compressed model method: {compressed_model_method}")
 
         self.hf_text_config = get_hf_text_config(self.hf_config)
         self.attention_chunk_size = getattr(
@@ -272,6 +295,7 @@ class ModelConfig:
             quantization=server_args.quantization,
             impl=server_args.impl,
             compressed_model_path=server_args.compressed_model_path,
+            compressed_model_method=server_args.compressed_model_method,
             **kwargs,
         )
 
