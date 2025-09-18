@@ -34,6 +34,7 @@ from sglang.srt.connector.utils import parse_model_name
 from sglang.srt.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.model_loader.utils import (
@@ -62,6 +63,11 @@ from sglang.srt.utils import (
 )
 from sglang.srt.layers.linear import LinearBase, RowParallelLinear
 from xpu_modelopt.compress.triton_tensor_sparser import TritonTensorSparser
+from sglang.srt.model_loader.hadamard_utils import (
+    get_hadK,
+    matmul_hadU_cuda,
+    HadamardTransform,
+)
 
 
 class LinearInputHook:
@@ -75,6 +81,39 @@ class LinearInputHook:
     def __call__(self, module, input):
         """CUDA Graph compatible hook function that processes the input tensor."""
         x = input[0]  # Get the input tensor
+
+        # Apply smooth scaling using pure tensor operations  
+        original_shape = x.shape
+        x = torch.div(x.view(-1, x.shape[-1]), self.smooth_scale).view(original_shape)
+
+        # Apply compression if available (keep original logic simple)
+        x = self.compress_x(x)
+
+        return x
+
+class DownProjInputHook:
+    """CUDA Graph compatible hook class for processing linear layer inputs with smooth scaling."""
+
+    def __init__(self, smooth_scale: torch.Tensor or int, dim: int, compress_x: callable = None):
+        self.smooth_scale = smooth_scale
+        # 简单处理：如果有compress_x就用，没有就用identity
+        self.compress_x = compress_x if compress_x is not None else lambda x: x
+
+        self.had_K, self.K = get_hadK(dim)
+
+        self.tp_rank = get_tensor_model_parallel_rank()
+        self.tp_size = get_tensor_model_parallel_world_size()
+        self.shard_size = dim // self.tp_size
+        
+    def __call__(self, module, input):
+        """CUDA Graph compatible hook function that processes the input tensor."""
+        x = input[0]  # Get the input tensor
+        if self.tp_size > 1:
+            x = tensor_model_parallel_all_gather(x)
+        x = matmul_hadU_cuda(x, self.had_K, self.K)
+        if self.tp_size > 1:
+            x = x[..., self.tp_rank * self.shard_size:(self.tp_rank + 1) * self.shard_size]
+
 
         # Apply smooth scaling using pure tensor operations  
         original_shape = x.shape
@@ -152,7 +191,7 @@ def _setup_input_hooks(model: nn.Module, model_config: ModelConfig, smooth_scale
     def _get_smooth_scale_for_module(module_name: str) -> float:
         """Get smooth scale for a specific module, handling TP and fused layers."""
         if smooth_scales_state_dict is None:
-            return compress_config.get('smooth_scale', 1.0)
+            return 1.0
         
         # Try exact match first
         smooth_scale_key = f"{module_name}.smooth_scale"
@@ -205,9 +244,12 @@ def _setup_input_hooks(model: nn.Module, model_config: ModelConfig, smooth_scale
             smooth_scale = _get_smooth_scale_for_module(name)
             
             # Create a hook instance for this specific module
-            hook_fn = LinearInputHook(smooth_scale, compress_x=compress_x)
+            if 'down_proj' in name:
+                hook_fn = DownProjInputHook(smooth_scale, model_config.hf_config.intermediate_size, compress_x=compress_x)
+            else:
+                hook_fn = LinearInputHook(smooth_scale, compress_x=compress_x)
             
-            logger.info(f"Registering input hook on linear layer: {name} with smooth_scale: {smooth_scale.shape}")
+            logger.info(f"Registering input hook on linear layer: {name} with smooth_scale: {smooth_scale.shape if smooth_scale != 1 else smooth_scale}")
             hook = module.register_forward_pre_hook(hook_fn)
             hooks.append(hook)
             registered_modules.append((name, smooth_scale))
@@ -570,7 +612,10 @@ class DefaultModelLoader(BaseModelLoader):
             
             # Setup input hooks for MLP and attention linear layers
             if hasattr(model_config, 'compressed_config') and model_config.compressed_config:
-                smooth_scales_state_dict = torch.load(os.path.join(model_config.compressed_model_path, "smooth_scales.bin"), map_location="cpu")
+                if model_config.compressed_model_method == "sq-format":
+                    smooth_scales_state_dict = torch.load(os.path.join(model_config.compressed_model_path, "smooth_scales.bin"), map_location="cpu")
+                else:
+                    smooth_scales_state_dict = None
                 _setup_input_hooks(model, model_config, smooth_scales_state_dict, target_device)
                 torch.cuda.synchronize()
 

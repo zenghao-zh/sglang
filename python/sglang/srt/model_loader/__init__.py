@@ -10,6 +10,11 @@ from sglang.srt.model_loader.utils import (
     get_architecture_class_name,
     get_model_architecture,
 )
+from sglang.srt.model_loader.hadamard_utils import (
+    get_hadK,
+    matmul_hadU_cuda,
+    HadamardTransform,
+)
 
 
 def get_model(
