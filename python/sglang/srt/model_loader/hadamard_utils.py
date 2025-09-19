@@ -132,7 +132,7 @@ def matmul_hadU_cuda(X, hadK, K):
     #     hadK = hadK.T.contiguous()
     input = X.view(-1, K, n // K)
     input = HadamardTransform.apply(input.contiguous()) / torch.tensor(n).sqrt()
-    input = hadK.to(input.device).to(input.dtype) @ input
+    input = hadK @ input
     return input.reshape(X.shape)
 
 

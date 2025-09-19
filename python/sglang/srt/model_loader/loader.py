@@ -94,12 +94,13 @@ class LinearInputHook:
 class DownProjInputHook:
     """CUDA Graph compatible hook class for processing linear layer inputs with smooth scaling."""
 
-    def __init__(self, smooth_scale: torch.Tensor or int, dim: int, compress_x: callable = None):
+    def __init__(self, smooth_scale: torch.Tensor or int, dim: int, compress_x: callable = None, device: torch.device = None, dtype: torch.dtype = None):
         self.smooth_scale = smooth_scale
         # 简单处理：如果有compress_x就用，没有就用identity
         self.compress_x = compress_x if compress_x is not None else lambda x: x
 
         self.had_K, self.K = get_hadK(dim)
+        self.had_K = self.had_K.to(device).to(dtype)
 
         self.tp_rank = get_tensor_model_parallel_rank()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -245,7 +246,7 @@ def _setup_input_hooks(model: nn.Module, model_config: ModelConfig, smooth_scale
             
             # Create a hook instance for this specific module
             if 'down_proj' in name:
-                hook_fn = DownProjInputHook(smooth_scale, model_config.hf_config.intermediate_size, compress_x=compress_x)
+                hook_fn = DownProjInputHook(smooth_scale, model_config.hf_config.intermediate_size, compress_x=compress_x, device=target_device, dtype=model_config.dtype)
             else:
                 hook_fn = LinearInputHook(smooth_scale, compress_x=compress_x)
             

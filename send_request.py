@@ -1,5 +1,5 @@
 import requests
-# python -m sglang.launch_server --model-path /ssd7/haozeng/models/Meta-Llama-3-8B --port 30000 --dtype bfloat16 --tp-size 2 --attention-backend flashinfer --sampling-backend flashinfer --compressed-model-path /ssd7/haozeng/xpu_modelopt_sq/tasks/llama/output
+# CUDA_VISIBLE_DEVICES=0,1 python -m sglang.launch_server --model-path /ssd7/haozeng/models/Meta-Llama-3-8B --port 30000 --dtype bfloat16 --tp-size 2 --attention-backend flashinfer --sampling-backend flashinfer --compressed-model-path /ssd7/haozeng/SpinQuant/output/Meta-Llama-3-8B_w4a8kv16bit/rotation --compressed-model-method spin-quant
 port = 30000
 
 # Try chat completions first
